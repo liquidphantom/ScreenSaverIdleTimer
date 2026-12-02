@@ -86,7 +86,7 @@ internal sealed class SaverContext : ApplicationContext
 
         menu = new ContextMenuStrip();
         menu.Items.Add("Test in 10 seconds", null, Test);
-        menu.Items.Add("Show timer status", null, ShowStatus);
+        //menu.Items.Add("Show timer status", null, ShowStatus);
         menu.Items.Add("Windows screen saver settings", null, delegate
         {
             Process.Start("control.exe", "desk.cpl,,@screensaver");
@@ -121,17 +121,19 @@ internal sealed class SaverContext : ApplicationContext
         idle.Restart();
         Notify("Test armed. Keyboard, mouse or controller input restarts the 10-second countdown.");
     }
+    
+    // Show the current status of the timer, including whether it is paused, the selected screensaver and timeout, media playback status, and input events recorded.
 
-    private void ShowStatus(object sender, EventArgs e)
-    {
-        string status = pause.Checked ? "Paused" : (testing ? "10-second test" : "Windows timeout");
-        string selected = settings.Enabled
-            ? Path.GetFileName(settings.Path) + " · " + TimeSpan.FromSeconds(settings.Seconds).TotalMinutes + " min"
-            : "No active Windows screensaver";
-        string inputs = string.Format("{0} controller samples, {1} keyboard or mouse events.",
-            controllerSamples, keyboardMouseEvents);
-        MessageBox.Show(status + "\r\n" + selected + "\r\n" + media.Status + "\r\n" + inputs + "\r\n" + lastLaunch, AppName);
-    }
+    //private void ShowStatus(object sender, EventArgs e)
+    //{
+    //    string status = pause.Checked ? "Paused" : (testing ? "10-second test" : "Windows timeout");
+    //    string selected = settings.Enabled
+    //        ? Path.GetFileName(settings.Path) + " · " + TimeSpan.FromSeconds(settings.Seconds).TotalMinutes + " min"
+    //        : "No active Windows screensaver";
+    //    string inputs = string.Format("{0} controller samples, {1} keyboard or mouse events.",
+    //        controllerSamples, keyboardMouseEvents);
+    //    MessageBox.Show(status + "\r\n" + selected + "\r\n" + media.Status + "\r\n" + inputs + "\r\n" + lastLaunch, AppName);
+    //}
 
     private void RecordActivity()
     {
