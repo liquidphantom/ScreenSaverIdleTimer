@@ -19,12 +19,26 @@ internal static class Program
     {
         try
         {
+            if (args.Length == 1 && NativeMonitor.IsWorkerCommand(args[0]))
+                return NativeMonitor.RunWorker(args[0]);
+
             if (args.Length == 1 && args[0] == "--check")
             {
                 using (new InputWindow(delegate { }))
+                using (var legacy = new NativeMonitor(NativeMonitor.LegacyCommand))
+                using (var media = new NativeMonitor(NativeMonitor.MediaCommand))
                 {
                     new ControllerActivity().Read();
-                    return 0;
+                    var timeout = Stopwatch.StartNew();
+                    while (timeout.Elapsed < TimeSpan.FromSeconds(10))
+                    {
+                        legacy.Update();
+                        media.Update();
+                        if (legacy.HasSample && media.HasSample)
+                            return 0;
+                        Thread.Sleep(75);
+                    }
+                    return 1;
                 }
             }
 
@@ -66,27 +80,21 @@ internal sealed class SaverContext : ApplicationContext
     private readonly ToolStripMenuItem pause;
     private readonly Stopwatch idle = Stopwatch.StartNew();
     private readonly ControllerActivity controllers = new ControllerActivity();
-    private readonly MediaPlayback media = new MediaPlayback();
+    private readonly NativeMonitor legacy = new NativeMonitor(NativeMonitor.LegacyCommand);
+    private readonly NativeMonitor media = new NativeMonitor(NativeMonitor.MediaCommand);
     private SaverSettings settings = new SaverSettings();
     private Process saver;
     private bool sawInput;
     private bool testing;
     private bool desktopAvailable;
     private long nextDesktopCheck;
-    private int controllerSamples, keyboardMouseEvents;
-    private string lastLaunch = "No screensaver launched yet.";
 
     internal SaverContext()
     {
-        input = new InputWindow(delegate
-        {
-            keyboardMouseEvents++;
-            RecordActivity();
-        });
+        input = new InputWindow(RecordActivity);
 
         menu = new ContextMenuStrip();
         menu.Items.Add("Test in 10 seconds", null, Test);
-        //menu.Items.Add("Show timer status", null, ShowStatus);
         menu.Items.Add("Windows screen saver settings", null, delegate
         {
             Process.Start("control.exe", "desk.cpl,,@screensaver");
@@ -116,24 +124,9 @@ internal sealed class SaverContext : ApplicationContext
         }
         pause.Checked = false;
         testing = true;
-        controllerSamples = 0;
-        keyboardMouseEvents = 0;
         idle.Restart();
         Notify("Test armed. Keyboard, mouse or controller input restarts the 10-second countdown.");
     }
-    
-    // Show the current status of the timer, including whether it is paused, the selected screensaver and timeout, media playback status, and input events recorded.
-
-    //private void ShowStatus(object sender, EventArgs e)
-    //{
-    //    string status = pause.Checked ? "Paused" : (testing ? "10-second test" : "Windows timeout");
-    //    string selected = settings.Enabled
-    //        ? Path.GetFileName(settings.Path) + " · " + TimeSpan.FromSeconds(settings.Seconds).TotalMinutes + " min"
-    //        : "No active Windows screensaver";
-    //    string inputs = string.Format("{0} controller samples, {1} keyboard or mouse events.",
-    //        controllerSamples, keyboardMouseEvents);
-    //    MessageBox.Show(status + "\r\n" + selected + "\r\n" + media.Status + "\r\n" + inputs + "\r\n" + lastLaunch, AppName);
-    //}
 
     private void RecordActivity()
     {
@@ -143,6 +136,10 @@ internal sealed class SaverContext : ApplicationContext
 
     private void OnTick(object sender, EventArgs e)
     {
+        legacy.Update();
+        media.Update();
+        bool legacyActivity = legacy.TakeActivity();
+
         if (saver != null)
         {
             if (saver.HasExited)
@@ -159,21 +156,17 @@ internal sealed class SaverContext : ApplicationContext
         {
             desktopAvailable = InputWindow.IsDesktopAvailable();
             settings = SaverSettings.Read();
-            media.Update();
             nextDesktopCheck = now + Stopwatch.Frequency / 2;
         }
-        if (pause.Checked || !desktopAvailable || !settings.Enabled || media.Playing)
+        if (pause.Checked || !desktopAvailable || !settings.Enabled || media.Active)
         {
             idle.Restart();
             return;
         }
-        if (controllers.Read())
-        {
-            controllerSamples++;
+        if (controllers.Read() || legacyActivity)
             RecordActivity();
-        }
         TimeSpan timeout = TimeSpan.FromSeconds(testing ? 10 : settings.Seconds);
-        if ((!sawInput && !testing) || idle.Elapsed < timeout || media.Busy || SaverSettings.IsRunning)
+        if ((!sawInput && !testing) || idle.Elapsed < timeout || media.WaitingForFirstSample || SaverSettings.IsRunning)
             return;
         if (!InputWindow.IsDesktopAvailable())
         {
@@ -189,18 +182,15 @@ internal sealed class SaverContext : ApplicationContext
             {
                 if (!SaverSettings.LockWorkStation())
                     throw new Win32Exception();
-                lastLaunch = "Windows lock requested at " + DateTime.Now.ToString("HH:mm:ss") + ".";
                 return;
             }
             saver = Process.Start(new ProcessStartInfo(settings.Path, "/s") { UseShellExecute = false });
             if (saver == null)
                 throw new InvalidOperationException("Windows did not start the selected screensaver.");
-            lastLaunch = "Screensaver launch requested at " + DateTime.Now.ToString("HH:mm:ss") + ".";
         }
         catch (Exception error)
         {
             pause.Checked = true;
-            lastLaunch = error.Message;
             Notify(error.Message);
         }
     }
@@ -253,6 +243,8 @@ internal sealed class SaverContext : ApplicationContext
         if (disposing)
         {
             timer.Dispose();
+            legacy.Dispose();
+            media.Dispose();
             tray.Dispose();
             menu.Dispose();
             input.Dispose();
@@ -316,62 +308,192 @@ internal sealed class SaverSettings
     }
 }
 
-internal sealed class MediaPlayback
+// Native controller and media calls have both caused process-terminating faults.
+// Keep each probe in its own process so the timer can continue if either one fails.
+internal sealed class NativeMonitor : IDisposable
 {
-    private GlobalSystemMediaTransportControlsSessionManager manager;
-    private Task<bool> sample;
-    private long sampledAt;
-    private bool? playing;
-    private string unavailable = "Windows media playback status unavailable.";
+    internal const string LegacyCommand = "--monitor-legacy";
+    internal const string MediaCommand = "--monitor-media";
+    private const string ActiveSample = "active";
+    private const string InactiveSample = "inactive";
+    private static readonly long ResponseTimeout = 10 * Stopwatch.Frequency;
+    private static readonly long RetryDelay = 15 * Stopwatch.Frequency;
 
-    internal bool Playing { get { return playing == true; } }
-    internal bool Busy { get { return sample != null && !sample.IsCompleted && playing == null; } }
-    internal string Status
+    private readonly string command;
+    private Worker worker;
+    private long retryAt;
+
+    internal NativeMonitor(string command)
     {
-        get
-        {
-            if (!playing.HasValue)
-                return unavailable;
-            return Playing ? "Media playing · timer suspended." : "No video playback reported.";
-        }
+        this.command = command;
+    }
+
+    internal bool Active { get { return worker != null && worker.State == ActiveSample; } }
+    internal bool HasSample { get { return worker != null && worker.State != null; } }
+    internal bool WaitingForFirstSample { get { return worker != null && !HasSample; } }
+
+    internal bool TakeActivity()
+    {
+        return worker != null && worker.TakeActivity();
     }
 
     internal void Update()
     {
-        if (sample != null)
-        {
-            if (!sample.IsCompleted)
-                return;
-            if (sample.IsFaulted)
-            {
-                var error = sample.Exception.GetBaseException();
-                unavailable = "Windows media playback status unavailable (0x" + error.HResult.ToString("X8") + ").";
-                playing = null;
-                manager = null;
-            }
-            else
-                playing = sample.Result;
-            sample = null;
-        }
         long now = Stopwatch.GetTimestamp();
-        if (now - sampledAt >= Stopwatch.Frequency)
+        if (worker != null)
         {
-            sampledAt = now;
-            sample = Task.Run((Func<Task<bool>>)ReadAsync);
+            if (!worker.HasExited && now - worker.LastResponse < ResponseTimeout)
+                return;
+
+            Dispose();
+            retryAt = now + RetryDelay;
+        }
+        if (now < retryAt)
+            return;
+
+        worker = new Worker(command);
+        try
+        {
+            worker.Start();
+        }
+        catch (Exception error) when (error is Win32Exception || error is InvalidOperationException)
+        {
+            Dispose();
+            retryAt = now + RetryDelay;
         }
     }
 
-    private async Task<bool> ReadAsync()
+    public void Dispose()
     {
-        if (manager == null)
-            manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask().ConfigureAwait(false);
-        foreach (var session in manager.GetSessions())
+        if (worker == null)
+            return;
+
+        worker.Dispose();
+        worker = null;
+    }
+
+    internal static bool IsWorkerCommand(string command)
+    {
+        return command == LegacyCommand || command == MediaCommand;
+    }
+
+    internal static int RunWorker(string command)
+    {
+        if (!Console.IsInputRedirected || !Console.IsOutputRedirected)
+            return 1;
+
+        // The pipe closes even if the tray process exits unexpectedly.
+        var parentWatcher = new Thread(delegate()
         {
-            var info = session.GetPlaybackInfo();
-            if (info == null)
-                continue;
-            if (ShouldSuspend(info.PlaybackStatus, info.PlaybackType))
-                return true;
+            Console.OpenStandardInput().ReadByte();
+            Environment.Exit(0);
+        }) { IsBackground = true };
+        parentWatcher.Start();
+
+        var legacy = command == LegacyCommand ? new LegacyControllerActivity() : null;
+        var media = command == MediaCommand ? new MediaPlayback() : null;
+        while (true)
+        {
+            bool active = legacy != null ? legacy.Read() : Task.Run(media.ReadAsync).GetAwaiter().GetResult();
+            Console.WriteLine(active ? ActiveSample : InactiveSample);
+            Console.Out.Flush();
+            Thread.Sleep(legacy != null ? 75 : 1000);
+        }
+    }
+
+    private sealed class Worker : IDisposable
+    {
+        private readonly Process process;
+        private long lastResponse = Stopwatch.GetTimestamp();
+        private volatile string state;
+        private int activity;
+        private bool started;
+
+        internal Worker(string command)
+        {
+            process = new Process
+            {
+                StartInfo = new ProcessStartInfo(Application.ExecutablePath, command)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true
+                }
+            };
+            process.OutputDataReceived += ReceiveSample;
+        }
+
+        internal long LastResponse { get { return Interlocked.Read(ref lastResponse); } }
+        internal string State { get { return state; } }
+        internal bool HasExited { get { return process.HasExited; } }
+
+        internal void Start()
+        {
+            started = process.Start();
+            if (!started)
+                throw new InvalidOperationException("The monitor did not start.");
+            process.BeginOutputReadLine();
+        }
+
+        private void ReceiveSample(object sender, DataReceivedEventArgs e)
+        {
+            if (e.Data != ActiveSample && e.Data != InactiveSample)
+                return;
+
+            Interlocked.Exchange(ref lastResponse, Stopwatch.GetTimestamp());
+            state = e.Data;
+            if (e.Data == ActiveSample)
+                Interlocked.Exchange(ref activity, 1);
+        }
+
+        internal bool TakeActivity()
+        {
+            return Interlocked.Exchange(ref activity, 0) != 0;
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                if (started)
+                {
+                    process.StandardInput.Close();
+                    if (!process.HasExited)
+                        process.Kill();
+                }
+            }
+            catch (IOException) { }
+            catch (Win32Exception) { }
+            catch (InvalidOperationException) { }
+            finally
+            {
+                process.Dispose();
+            }
+        }
+    }
+}
+
+internal sealed class MediaPlayback
+{
+    private GlobalSystemMediaTransportControlsSessionManager manager;
+
+    internal async Task<bool> ReadAsync()
+    {
+        try
+        {
+            if (manager == null)
+                manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask().ConfigureAwait(false);
+            foreach (var session in manager.GetSessions())
+            {
+                var info = session.GetPlaybackInfo();
+                if (info != null && ShouldSuspend(info.PlaybackStatus, info.PlaybackType))
+                    return true;
+            }
+        }
+        catch (Exception)
+        {
+            manager = null;
         }
         return false;
     }
@@ -389,14 +511,8 @@ internal sealed class ControllerActivity
     private const int TriggerThreshold = 30;
     private const int LeftDeadZone = 7849;
     private const int RightDeadZone = 8689;
-    private const uint ReadAllJoystickControls = 0xFF;
-    private const uint HasPov = 0x10;
-    private const uint CentredPov = 0xFFFF;
-    private static readonly uint JoystickStateSize = (uint)Marshal.SizeOf(typeof(JoystickState));
-    private static readonly uint JoystickCapsSize = (uint)Marshal.SizeOf(typeof(JoystickCaps));
 
     private readonly XboxController[] xbox = new XboxController[4];
-    private readonly LegacyController[] legacy = new LegacyController[Math.Min(joyGetNumDevs(), 16u)];
     private long nextDiscovery;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -408,34 +524,8 @@ internal sealed class ControllerActivity
         public short LeftX, LeftY, RightX, RightY;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct JoystickState
-    {
-        public uint Size, Flags, X, Y, Z, R, U, V, Buttons, ButtonNumber, Pov, Reserved1, Reserved2;
-    }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    internal struct JoystickCaps
-    {
-        public ushort Manufacturer, Product;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string ProductName;
-        public uint XMin, XMax, YMin, YMax, ZMin, ZMax, ButtonCount, MinimumPeriod, MaximumPeriod;
-        public uint RMin, RMax, UMin, UMax, VMin, VMax, Flags, MaximumAxes, AxisCount, MaximumButtons;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string RegistryKey;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string OemName;
-    }
-
     [DllImport("xinput1_4.dll")]
     private static extern uint XInputGetState(uint slot, out XInputState state);
-
-    [DllImport("winmm.dll")]
-    private static extern uint joyGetNumDevs();
-
-    [DllImport("winmm.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern uint joyGetDevCapsW(UIntPtr slot, out JoystickCaps caps, uint size);
-
-    [DllImport("winmm.dll")]
-    private static extern uint joyGetPosEx(uint slot, ref JoystickState state);
 
     internal bool Read()
     {
@@ -462,27 +552,6 @@ internal sealed class ControllerActivity
                 activity = true;
         }
 
-        for (uint slot = 0; slot < legacy.Length; slot++)
-        {
-            if (!discover && legacy[slot] == null)
-                continue;
-
-            var state = new JoystickState { Size = JoystickStateSize, Flags = ReadAllJoystickControls };
-            if (joyGetPosEx(slot, ref state) != 0)
-            {
-                legacy[slot] = null;
-                continue;
-            }
-            if (legacy[slot] == null)
-            {
-                JoystickCaps caps;
-                if (joyGetDevCapsW(new UIntPtr(slot), out caps, JoystickCapsSize) != 0)
-                    continue;
-                legacy[slot] = new LegacyController(caps, state);
-            }
-            if (legacy[slot].Read(state, now))
-                activity = true;
-        }
         return activity;
     }
 
@@ -537,6 +606,76 @@ internal sealed class ControllerActivity
             return active != StickIsActive(previousX, previousY, deadZone)
                 || (active && (Math.Abs(x - previousX) >= 1500 || Math.Abs(y - previousY) >= 1500));
         }
+    }
+}
+
+internal sealed class LegacyControllerActivity
+{
+    private const uint ReadAllJoystickControls = 0xFF;
+    private const uint HasPov = 0x10;
+    private const uint CentredPov = 0xFFFF;
+    private static readonly uint JoystickStateSize = (uint)Marshal.SizeOf(typeof(JoystickState));
+    private static readonly uint JoystickCapsSize = (uint)Marshal.SizeOf(typeof(JoystickCaps));
+
+    private readonly LegacyController[] legacy = new LegacyController[Math.Min(joyGetNumDevs(), 16u)];
+    private long nextDiscovery;
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct JoystickState
+    {
+        public uint Size, Flags, X, Y, Z, R, U, V, Buttons, ButtonNumber, Pov, Reserved1, Reserved2;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    internal struct JoystickCaps
+    {
+        public ushort Manufacturer, Product;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string ProductName;
+        public uint XMin, XMax, YMin, YMax, ZMin, ZMax, ButtonCount, MinimumPeriod, MaximumPeriod;
+        public uint RMin, RMax, UMin, UMax, VMin, VMax, Flags, MaximumAxes, AxisCount, MaximumButtons;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string RegistryKey;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string OemName;
+    }
+
+    [DllImport("winmm.dll")]
+    private static extern uint joyGetNumDevs();
+
+    [DllImport("winmm.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint joyGetDevCapsW(UIntPtr slot, out JoystickCaps caps, uint size);
+
+    [DllImport("winmm.dll")]
+    private static extern uint joyGetPosEx(uint slot, ref JoystickState state);
+
+    internal bool Read()
+    {
+        long now = Stopwatch.GetTimestamp();
+        bool discover = now >= nextDiscovery;
+        if (discover)
+            nextDiscovery = now + Stopwatch.Frequency * 2;
+
+        bool activity = false;
+        for (uint slot = 0; slot < legacy.Length; slot++)
+        {
+            if (!discover && legacy[slot] == null)
+                continue;
+
+            var state = new JoystickState { Size = JoystickStateSize, Flags = ReadAllJoystickControls };
+            if (joyGetPosEx(slot, ref state) != 0)
+            {
+                legacy[slot] = null;
+                continue;
+            }
+            if (legacy[slot] == null)
+            {
+                JoystickCaps caps;
+                if (joyGetDevCapsW(new UIntPtr(slot), out caps, JoystickCapsSize) != 0)
+                    continue;
+                legacy[slot] = new LegacyController(caps, state);
+            }
+            if (legacy[slot].Read(state, now))
+                activity = true;
+        }
+        return activity;
     }
 
     internal sealed class LegacyController
