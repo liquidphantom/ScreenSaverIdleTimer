@@ -73,6 +73,7 @@ internal sealed class SaverContext : ApplicationContext
     private const string AppName = "Screensaver Idle Timer";
     private const string StartupName = "ScreenSaverIdleTimer";
     private const string StartupKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private static readonly long SaverFocusTimeout = 2 * Stopwatch.Frequency;
     private readonly InputWindow input;
     private readonly System.Windows.Forms.Timer timer;
     private readonly ContextMenuStrip menu;
@@ -84,10 +85,24 @@ internal sealed class SaverContext : ApplicationContext
     private readonly NativeMonitor media = new NativeMonitor(NativeMonitor.MediaCommand);
     private SaverSettings settings = new SaverSettings();
     private Process saver;
+    private IntPtr foregroundBeforeSaver;
+    private long saverFocusDeadline;
     private bool sawInput;
     private bool testing;
     private bool desktopAvailable;
     private long nextDesktopCheck;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(int processId);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr window);
 
     internal SaverContext()
     {
@@ -132,6 +147,7 @@ internal sealed class SaverContext : ApplicationContext
     {
         sawInput = true;
         idle.Restart();
+        saverFocusDeadline = 0;
     }
 
     private void OnTick(object sender, EventArgs e)
@@ -146,8 +162,11 @@ internal sealed class SaverContext : ApplicationContext
             {
                 saver.Dispose();
                 saver = null;
+                saverFocusDeadline = 0;
                 idle.Restart();
             }
+            else if (saverFocusDeadline != 0)
+                TryFocusSaver();
             return;
         }
 
@@ -184,15 +203,40 @@ internal sealed class SaverContext : ApplicationContext
                     throw new Win32Exception();
                 return;
             }
+            foregroundBeforeSaver = GetForegroundWindow();
             saver = Process.Start(new ProcessStartInfo(settings.Path, "/s") { UseShellExecute = false });
             if (saver == null)
                 throw new InvalidOperationException("Windows did not start the selected screensaver.");
+
+            AllowSetForegroundWindow(saver.Id);
+            saverFocusDeadline = Stopwatch.GetTimestamp() + SaverFocusTimeout;
         }
         catch (Exception error)
         {
             pause.Checked = true;
             Notify(error.Message);
         }
+    }
+
+    private void TryFocusSaver()
+    {
+        IntPtr foreground = GetForegroundWindow();
+        uint foregroundProcessId = 0;
+        if (foreground != IntPtr.Zero)
+            GetWindowThreadProcessId(foreground, out foregroundProcessId);
+
+        if (Stopwatch.GetTimestamp() >= saverFocusDeadline || foregroundProcessId == saver.Id
+            || (foreground != IntPtr.Zero && foreground != foregroundBeforeSaver))
+        {
+            saverFocusDeadline = 0;
+            return;
+        }
+
+        // The launched process may take a few ticks to create its full-screen window.
+        saver.Refresh();
+        IntPtr window = saver.MainWindowHandle;
+        if (window != IntPtr.Zero && InputWindow.IsDesktopAvailable())
+            SetForegroundWindow(window);
     }
 
     private void Notify(string message)
